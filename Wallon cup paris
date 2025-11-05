@@ -1,0 +1,413 @@
+/*
+PariTournoi - Main React App (App.jsx)
+
+This single-file React component is the core of a mini betting app for a group tournament.
+
+It uses:
+- React (hooks)
+- TailwindCSS classes (assumes Tailwind is installed/loaded)
+- Firebase v9 modular SDK (Auth + Firestore)
+
+INSTRUCTIONS: Put this file as src/App.jsx in a Vite or Create React App project.
+Provide Firebase config through environment variables (see README instructions in the chat).
+
+Notes:
+- This is a compact, educational implementation and aims to be deployable to Vercel.
+- Replace placeholders and follow deployment steps provided separately.
+*/
+
+import React, { useEffect, useState } from 'react';
+import { initializeApp } from 'firebase/app';
+import {
+  getAuth,
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  sendPasswordResetEmail,
+  signOut,
+  onAuthStateChanged,
+} from 'firebase/auth';
+import {
+  getFirestore,
+  collection,
+  doc,
+  setDoc,
+  getDoc,
+  getDocs,
+  addDoc,
+  updateDoc,
+  query,
+  where,
+  orderBy,
+  serverTimestamp,
+  writeBatch,
+} from 'firebase/firestore';
+
+// --- Firebase init (read from env vars) ---
+const firebaseConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID,
+};
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+// --- Helper constants ---
+const STARTING_BALANCE = 1000;
+
+// --- UI components ---
+function Header({ user, onLogout }) {
+  return (
+    <header className="bg-gradient-to-r from-sky-700 to-green-600 text-white p-4 flex justify-between items-center">
+      <div className="flex items-center gap-3">
+        <div className="text-2xl font-bold">PariTournoi</div>
+        <div className="text-sm opacity-90">Paris & cotes — Phase de groupes</div>
+      </div>
+      <div>
+        {user ? (
+          <div className="flex items-center gap-3">
+            <div className="text-sm">{user.email}</div>
+            <button onClick={onLogout} className="bg-white text-sky-700 px-3 py-1 rounded">Déconnexion</button>
+          </div>
+        ) : null}
+      </div>
+    </header>
+  );
+}
+
+function Auth({ onLogin }) {
+  const [mode, setMode] = useState('login'); // or 'register'
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+
+  async function submit(e) {
+    e.preventDefault();
+    setError('');
+    try {
+      if (mode === 'register') {
+        const userCred = await createUserWithEmailAndPassword(auth, email, password);
+        // create user doc in Firestore
+        await setDoc(doc(db, 'users', userCred.user.uid), {
+          email,
+          createdAt: serverTimestamp(),
+          balance: STARTING_BALANCE,
+          isAdmin: false,
+        });
+      } else {
+        await signInWithEmailAndPassword(auth, email, password);
+      }
+      onLogin();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  return (
+    <div className="max-w-md mx-auto p-6 bg-white rounded shadow mt-6">
+      <h2 className="text-xl font-semibold mb-4">{mode === 'login' ? 'Connexion' : "S'inscrire"}</h2>
+      <form onSubmit={submit} className="flex flex-col gap-3">
+        <input type="email" placeholder="Email" value={email} onChange={e => setEmail(e.target.value)} className="border p-2 rounded" required />
+        <input type="password" placeholder="Mot de passe" value={password} onChange={e => setPassword(e.target.value)} className="border p-2 rounded" required />
+        <div className="flex gap-2">
+          <button className="bg-sky-600 text-white px-4 py-2 rounded" type="submit">{mode === 'login' ? 'Se connecter' : "S'inscrire"}</button>
+          <button type="button" onClick={() => setMode(mode === 'login' ? 'register' : 'login')} className="px-3 py-2 border rounded">{mode === 'login' ? "Créer un compte" : 'J’ai déjà un compte'}</button>
+        </div>
+        {error && <div className="text-red-600 text-sm">{error}</div>}
+      </form>
+      <div className="text-xs opacity-80 mt-3">Aucun argent réel — points virtuels uniquement.</div>
+    </div>
+  );
+}
+
+function AdminPanel({ user }) {
+  const [teamsCSV, setTeamsCSV] = useState('');
+  const [matchCSV, setMatchCSV] = useState('');
+  const [message, setMessage] = useState('');
+
+  async function createMatchFromObj(m) {
+    // m should contain: group, datetimeISO, teamA, teamB, oddsA, oddsB, oddsDraw (optional)
+    await addDoc(collection(db, 'matches'), {
+      group: m.group || 'A',
+      teamA: m.teamA,
+      teamB: m.teamB,
+      datetime: m.datetime || new Date().toISOString(),
+      odds: m.odds || { A: 1.8, B: 2.0 },
+      result: null,
+      createdAt: serverTimestamp(),
+    });
+  }
+
+  async function handleSeedMatches() {
+    setMessage('Import en cours...');
+    try {
+      // expect semicolon-separated lines: group;ISOdate;teamA;teamB;oddsA;oddsB
+      const lines = matchCSV.split('\n').map(l => l.trim()).filter(Boolean);
+      for (const line of lines) {
+        const parts = line.split(';').map(p => p.trim());
+        if (parts.length < 4) continue;
+        const [group, datetime, teamA, teamB, oddsA, oddsB] = parts;
+        await createMatchFromObj({ group, datetime, teamA, teamB, odds: { A: Number(oddsA)||1.8, B: Number(oddsB)||2.0 } });
+      }
+      setMessage('Import OK');
+    } catch (err) {
+      setMessage('Erreur: ' + err.message);
+    }
+  }
+
+  async function setResultForMatch(matchId, resultObj) {
+    // resultObj: { winner: 'A'|'B'|'draw', scoreA, scoreB }
+    const matchRef = doc(db, 'matches', matchId);
+    await updateDoc(matchRef, { result: resultObj });
+
+    // settle bets for this match
+    const betsQ = query(collection(db, 'bets'), where('matchId', '==', matchId));
+    const betsSnap = await getDocs(betsQ);
+    const batch = writeBatch(db);
+
+    for (const bdoc of betsSnap.docs) {
+      const bet = bdoc.data();
+      let won = false;
+      if (!bet.choice) continue;
+      if (resultObj.winner === 'draw' && bet.choice === 'draw') won = true;
+      if (resultObj.winner === 'A' && bet.choice === 'A') won = true;
+      if (resultObj.winner === 'B' && bet.choice === 'B') won = true;
+
+      const userRef = doc(db, 'users', bet.userId);
+      if (won) {
+        const payout = Math.round(bet.amount * bet.odds * 100) / 100;
+        // add payout to user balance
+        batch.update(userRef, { balance: (bet.userBalanceAfter || 0) + payout });
+        batch.update(bdoc.ref, { settled: true, won: true, payout });
+      } else {
+        batch.update(bdoc.ref, { settled: true, won: false, payout: 0 });
+      }
+    }
+
+    await batch.commit();
+  }
+
+  return (
+    <div className="p-4 bg-white rounded shadow mt-6">
+      <h3 className="font-semibold text-lg mb-3">Panneau admin</h3>
+      <div className="mb-4">
+        <div className="text-sm mb-1">Importer des matchs (format: groupe;ISOdate;equipeA;equipeB;oddsA;oddsB)</div>
+        <textarea value={matchCSV} onChange={e => setMatchCSV(e.target.value)} rows={6} className="w-full border p-2 rounded" />
+        <div className="flex gap-2 mt-2">
+          <button onClick={handleSeedMatches} className="bg-sky-600 text-white px-3 py-1 rounded">Importer matchs</button>
+        </div>
+      </div>
+      <div className="text-sm text-green-700">{message}</div>
+      <div className="mt-4 text-xs opacity-80">Quand un admin saisit le résultat, les paris sur le match sont calculés et les soldes mis à jour.</div>
+    </div>
+  );
+}
+
+function MatchCard({ match, user, onPlaceBet }) {
+  const [amount, setAmount] = useState(50);
+  const [choice, setChoice] = useState('A');
+
+  return (
+    <div className="border rounded p-3 bg-white shadow">
+      <div className="flex justify-between items-center">
+        <div>
+          <div className="text-sm text-gray-500">Groupe {match.group} — {new Date(match.datetime).toLocaleString()}</div>
+          <div className="text-lg font-semibold mt-1">{match.teamA} <span className="opacity-60">vs</span> {match.teamB}</div>
+        </div>
+        <div className="text-right">
+          <div className="text-sm">Cotes</div>
+          <div className="text-lg font-mono">A: {match.odds?.A || 1.8} — B: {match.odds?.B || 2.0}</div>
+        </div>
+      </div>
+
+      <div className="mt-3 flex gap-2 items-center">
+        <select value={choice} onChange={e => setChoice(e.target.value)} className="border p-1 rounded">
+          <option value="A">{match.teamA}</option>
+          <option value="B">{match.teamB}</option>
+          <option value="draw">Match nul</option>
+        </select>
+        <input type="number" value={amount} onChange={e => setAmount(Number(e.target.value))} className="border p-1 rounded w-28" />
+        <button onClick={() => onPlaceBet(match.id, choice, amount)} className="bg-green-600 text-white px-3 py-1 rounded">Parier</button>
+      </div>
+
+      {match.result && (
+        <div className="mt-2 text-sm text-gray-700">Résultat: {match.result.scoreA} - {match.result.scoreB} (winner: {match.result.winner})</div>
+      )}
+    </div>
+  );
+}
+
+function Leaderboard({ users }) {
+  return (
+    <div className="bg-white p-3 rounded shadow">
+      <h4 className="font-semibold mb-2">Classement</h4>
+      <ol className="list-decimal pl-5">{users.map(u => (
+        <li key={u.id} className="mb-1">{u.email} — <span className="font-mono">{Math.round(u.balance)}</span></li>
+      ))}</ol>
+    </div>
+  );
+}
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [userDoc, setUserDoc] = useState(null);
+  const [matches, setMatches] = useState([]);
+  const [usersList, setUsersList] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [adminMode, setAdminMode] = useState(false);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (u) => {
+      setUser(u);
+      if (u) {
+        const docRef = doc(db, 'users', u.uid);
+        const snap = await getDoc(docRef);
+        if (snap.exists()) setUserDoc({ id: snap.id, ...snap.data() });
+        // check admin
+        setAdminMode(snap.exists() && snap.data().isAdmin);
+      } else {
+        setUserDoc(null);
+        setAdminMode(false);
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    async function load() {
+      setLoading(true);
+      const mSnap = await getDocs(collection(db, 'matches'));
+      const mm = mSnap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a,b)=> new Date(a.datetime) - new Date(b.datetime));
+      setMatches(mm);
+      const uSnap = await getDocs(query(collection(db, 'users'), orderBy('balance', 'desc')));
+      const uu = uSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+      setUsersList(uu);
+      setLoading(false);
+    }
+    load();
+  }, [user]);
+
+  async function placeBet(matchId, choice, amount) {
+    if (!user) { alert('Connecte-toi pour parier'); return; }
+    if (amount <= 0) return alert('Montant invalide');
+
+    // get user doc again to ensure balance
+    const uRef = doc(db, 'users', user.uid);
+    const uSnap = await getDoc(uRef);
+    if (!uSnap.exists()) return alert('Utilisateur introuvable');
+    const udata = uSnap.data();
+    if (udata.balance < amount) return alert('Solde insuffisant');
+
+    const mRef = doc(db, 'matches', matchId);
+    const mSnap = await getDoc(mRef);
+    if (!mSnap.exists()) return alert('Match introuvable');
+    const mdata = mSnap.data();
+
+    const odds = choice === 'A' ? (mdata.odds?.A||1.8) : choice === 'B' ? (mdata.odds?.B||2.0) : (mdata.odds?.draw||3.5);
+
+    // create bet and deduct balance
+    const bet = {
+      userId: user.uid,
+      userEmail: user.email,
+      matchId,
+      choice,
+      amount,
+      odds,
+      createdAt: serverTimestamp(),
+      settled: false,
+    };
+
+    await addDoc(collection(db, 'bets'), bet);
+    await updateDoc(uRef, { balance: udata.balance - amount });
+    alert('Pari enregistré');
+  }
+
+  async function adminSetResult(matchId) {
+    const scoreA = prompt('Score équipe A (nombre)');
+    if (scoreA === null) return;
+    const scoreB = prompt('Score équipe B (nombre)');
+    if (scoreB === null) return;
+    const sA = Number(scoreA), sB = Number(scoreB);
+    let winner = 'draw';
+    if (sA > sB) winner = 'A';
+    if (sB > sA) winner = 'B';
+    await updateDoc(doc(db, 'matches', matchId), { result: { scoreA: sA, scoreB: sB, winner } });
+
+    // settle bets: simple implementation (non-batch for clarity)
+    const betsQ = query(collection(db, 'bets'), where('matchId', '==', matchId));
+    const betsSnap = await getDocs(betsQ);
+    for (const bdoc of betsSnap.docs) {
+      const bet = bdoc.data();
+      let won = false;
+      if (bet.choice === winner) won = true;
+      if (winner === 'draw' && bet.choice === 'draw') won = true;
+      const userRef = doc(db, 'users', bet.userId);
+      const userSnap = await getDoc(userRef);
+      const userData = userSnap.data();
+      if (won) {
+        const payout = Math.round(bet.amount * bet.odds * 100)/100;
+        await updateDoc(userRef, { balance: (userData.balance || 0) + payout });
+        await updateDoc(bdoc.ref, { settled: true, won: true, payout });
+      } else {
+        await updateDoc(bdoc.ref, { settled: true, won: false, payout: 0 });
+      }
+    }
+
+    alert('Résultat enregistré et paris traités');
+  }
+
+  async function logout() {
+    await signOut(auth);
+  }
+
+  if (loading) return <div className="p-6">Chargement…</div>;
+
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-slate-100 to-slate-200">
+      <Header user={user} onLogout={logout} />
+      <main className="max-w-5xl mx-auto p-4">
+        {!user && <Auth onLogin={() => {}} />}
+        {user && (
+          <div className="grid grid-cols-3 gap-4 mt-4">
+            <div className="col-span-2">
+              <div className="grid grid-cols-2 gap-4">
+                {matches.map(m => (
+                  <div key={m.id}>
+                    <MatchCard match={m} user={user} onPlaceBet={placeBet} />
+                    {adminMode && (
+                      <div className="mt-2 flex gap-2">
+                        <button onClick={() => adminSetResult(m.id)} className="bg-orange-600 text-white px-3 py-1 rounded">Saisir résultat</button>
+                        <button onClick={() => {
+                          const newOddsA = prompt('Nouvelle cote équipe A', m.odds?.A || 1.8);
+                          const newOddsB = prompt('Nouvelle cote équipe B', m.odds?.B || 2.0);
+                          if (!newOddsA || !newOddsB) return;
+                          updateDoc(doc(db,'matches',m.id), { odds: { A: Number(newOddsA), B: Number(newOddsB) } });
+                        }} className="bg-blue-600 text-white px-3 py-1 rounded">Modifier cotes</button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div>
+              <div className="bg-white p-3 rounded shadow">
+                <div className="font-semibold">Mon profil</div>
+                {userDoc && <div className="mt-2">Email: {user.email}<br/>Solde: <span className="font-mono">{Math.round(userDoc.balance)}</span></div>}
+              </div>
+
+              <div className="mt-4">
+                <Leaderboard users={usersList} />
+              </div>
+
+              {adminMode && <div className="mt-4"><AdminPanel user={user} /></div>}
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
